@@ -69,6 +69,11 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean sLongPressed = false;
     private static volatile long sLastDrawnUptimeMs = 0L;
     private static volatile boolean sLoggedGeometry = false;
+    private static volatile Class<?> sAbsCandCls;
+    private static volatile boolean sN1CalledInFrame = false;
+    private static volatile int sN1OffsetX = 0;
+    private static volatile int sN1OffsetY = 0;
+    private static volatile String sLastGeoKey = "";
 
     private static volatile int sLastEnglishLayout = TYPE_ENGLISH_26;
     private static volatile boolean sProtectBaiduSlots = false;
@@ -138,10 +143,37 @@ public final class MainHook implements IXposedHookLoadPackage {
                 "com.baidu.input.panel.render.cand.AbsCandHandler", sClassLoader);
         Class<?> themeLoaderCls = XposedHelpers.findClassIfExists(
                 "com.baidu.input.ime.params.ThemeLoader", sClassLoader);
+        sAbsCandCls = absCandCls;
         if (absCandCls != null && themeLoaderCls != null) {
+            try {
+                Class<?> candHandlerForN1 = XposedHelpers.findClassIfExists(
+                        "com.baidu.input.ime.cand.CandHandler", sClassLoader);
+                if (candHandlerForN1 != null) {
+                    XposedHelpers.findAndHookMethod(candHandlerForN1, "N1",
+                            Canvas.class, int.class, int.class, themeLoaderCls, byte.class, new XC_MethodHook() {
+                                @Override
+                                protected void beforeHookedMethod(MethodHookParam param) {
+                                    try {
+                                        sN1OffsetX = (Integer) param.args[1];
+                                        sN1OffsetY = (Integer) param.args[2];
+                                        sN1CalledInFrame = true;
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            });
+                    log("Hooked CandHandler.N1");
+                }
+            } catch (Throwable t) {
+                logError("Optional hook N1 skipped", t);
+            }
             try {
                 XposedHelpers.findAndHookMethod(absCandCls, "b2",
                         Canvas.class, themeLoaderCls, byte.class, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                sN1CalledInFrame = false;
+                            }
+
                             @Override
                             protected void afterHookedMethod(MethodHookParam param) {
                                 Canvas canvas = (Canvas) param.args[0];
@@ -269,19 +301,79 @@ public final class MainHook implements IXposedHookLoadPackage {
                 return;
             }
 
-            List<Rect> visibleRects = new ArrayList<>();
+            Class<?> absCandCls = sAbsCandCls;
+            try {
+                int c1 = XposedHelpers.getStaticIntField(absCandCls, "c1");
+                byte w1 = XposedHelpers.getStaticByteField(absCandCls, "w1");
+                if (w1 != 0 || Math.abs(c1) > 4) {
+                    sEnVisible = false;
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            float baseDiameter = barRect.height() * 0.522f;
+            float maxSingleIconW = barRect.height() * 1.60f;
+            List<Rect> rawRects = new ArrayList<>();
+
+            int stripIdx = -1;
+            try {
+                stripIdx = XposedHelpers.getIntField(candHandler, "J0");
+            } catch (Throwable ignored) {
+            }
             for (int i = 0; i < iconRects.length; i++) {
                 Rect r = iconRects[i];
-                if (r == null || r.width() <= 0 || r.height() <= 0) {
+                if (i == stripIdx || r == null || r.width() <= 0 || r.height() <= 0) {
                     continue;
                 }
                 if (iconVisible != null && i < iconVisible.length && !iconVisible[i]) {
                     continue;
                 }
-                // Deduplicate overlapping rects
+                if (r.width() > maxSingleIconW) {
+                    continue;
+                }
+                rawRects.add(new Rect(r));
+            }
+            try {
+                Rect k1 = (Rect) XposedHelpers.getStaticObjectField(absCandCls, "k1");
+                Rect[] q1 = (Rect[]) XposedHelpers.getStaticObjectField(absCandCls, "q1");
+                if (q1 != null && k1 != null && k1.width() > 0) {
+                    int offX = sN1CalledInFrame ? sN1OffsetX : k1.left;
+                    int offY = sN1CalledInFrame ? sN1OffsetY : k1.top;
+                    for (Rect qr : q1) {
+                        if (qr == null || qr.width() <= 0 || qr.height() <= 0 || qr.width() > maxSingleIconW) {
+                            continue;
+                        }
+                        Rect world = new Rect(qr);
+                        world.offset(offX, offY);
+                        if (world.right > k1.left + 4 && world.left < k1.right - 4
+                                && world.right > barRect.left && world.left < barRect.right) {
+                            rawRects.add(world);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Object fixedSwitch = XposedHelpers.getObjectField(candHandler, "S0");
+                if (fixedSwitch != null) {
+                    Object fb = XposedHelpers.callMethod(fixedSwitch, "d");
+                    if (fb != null) {
+                        Rect fr = (Rect) XposedHelpers.callMethod(fb, "b");
+                        if (fr != null && fr.width() > 0 && fr.height() > 0 && fr.width() <= maxSingleIconW
+                                && fr.centerY() >= barRect.top && fr.centerY() <= barRect.bottom) {
+                            rawRects.add(new Rect(fr));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            List<Rect> visibleRects = new ArrayList<>();
+            for (Rect r : rawRects) {
                 boolean dup = false;
                 for (Rect existing : visibleRects) {
-                    if (Math.abs(existing.centerX() - r.centerX()) < 12) {
+                    if (Math.abs(existing.centerX() - r.centerX()) < baseDiameter * 0.45f) {
                         dup = true;
                         break;
                     }
@@ -290,15 +382,12 @@ public final class MainHook implements IXposedHookLoadPackage {
                     visibleRects.add(r);
                 }
             }
-
             if (visibleRects.size() < 2) {
                 sEnVisible = false;
                 return;
             }
-
             Collections.sort(visibleRects, Comparator.comparingInt(Rect::centerX));
 
-            // Find the largest center-to-center horizontal gap (on Baidu IME this is between [du] and [emoji])
             int bestIdx = -1;
             int maxCenterGap = 0;
             for (int i = 0; i < visibleRects.size() - 1; i++) {
@@ -308,56 +397,87 @@ public final class MainHook implements IXposedHookLoadPackage {
                     bestIdx = i;
                 }
             }
-
             if (bestIdx < 0) {
                 sEnVisible = false;
                 return;
             }
-
             Rect leftNeighbor = visibleRects.get(bestIdx);
             Rect rightNeighbor = visibleRects.get(bestIdx + 1);
 
-            // Estimate native icon-to-icon step from adjacent cluster icons (never narrower than 1.40 * diameter)
-            float diameter = barRect.height() * 0.516f;
-            float step = Float.MAX_VALUE;
-            for (int i = 0; i < visibleRects.size() - 1; i++) {
-                if (i == bestIdx) {
-                    continue;
-                }
-                int diff = visibleRects.get(i + 1).centerX() - visibleRects.get(i).centerX();
-                if (diff >= diameter * 1.28f && diff <= diameter * 1.75f && diff < step) {
-                    step = diff;
+            float lo = baseDiameter * 1.18f;
+            float hi = baseDiameter * 2.15f;
+            List<Integer> diffs = new ArrayList<>();
+            for (int i = bestIdx + 1; i < visibleRects.size() - 1; i++) {
+                int d = visibleRects.get(i + 1).centerX() - visibleRects.get(i).centerX();
+                if (d >= lo && d <= hi) {
+                    diffs.add(d);
                 }
             }
-            if (step == Float.MAX_VALUE) {
-                step = diameter * 1.40f;
+            if (diffs.isEmpty()) {
+                for (int i = 0; i < bestIdx; i++) {
+                    int d = visibleRects.get(i + 1).centerX() - visibleRects.get(i).centerX();
+                    if (d >= lo && d <= hi) {
+                        diffs.add(d);
+                    }
+                }
             }
-            diameter = Math.min(diameter, step * 0.715f);
+            float step;
+            if (diffs.isEmpty()) {
+                step = baseDiameter * 1.40f;
+            } else {
+                Collections.sort(diffs);
+                step = diffs.get(diffs.size() / 2);
+            }
+            float diameter = Math.min(baseDiameter, step * 0.72f);
             float radius = diameter * 0.5f;
 
-            // Ensure there is enough room between leftNeighbor and rightNeighbor without colliding
-            if (maxCenterGap < diameter * 2.15f) {
+            float cx = rightNeighbor.centerX() - step;
+            if (cx - leftNeighbor.centerX() < diameter * 1.15f) {
+                if (maxCenterGap >= diameter * 2.18f) {
+                    cx = (leftNeighbor.centerX() + rightNeighbor.centerX()) * 0.5f;
+                } else {
+                    sEnVisible = false;
+                    return;
+                }
+            }
+            if (cx - radius < barRect.left + 6f || cx + radius > barRect.right - 6f) {
                 sEnVisible = false;
                 return;
             }
-
-            // Align exactly one native step (1.40x diameter) to the left of rightNeighbor (e.g. [emoji])
-            float cx = rightNeighbor.centerX() - step;
-            float minCx = leftNeighbor.centerX() + diameter * 1.15f;
-            if (cx < minCx) {
-                cx = (leftNeighbor.centerX() + rightNeighbor.centerX()) * 0.5f;
+            for (Rect occ : visibleRects) {
+                if (Math.abs(cx - occ.centerX()) < diameter + 8f) {
+                    sEnVisible = false;
+                    return;
+                }
             }
             float cy = rightNeighbor.centerY();
+            if (cy < barRect.top || cy > barRect.bottom) {
+                cy = barRect.exactCenterY();
+            }
 
-            // Update hit target rect
-            int hitHalfW = Math.round(Math.min(step * 0.48f, radius * 1.25f));
-            sEnHitRect.set(
-                    Math.round(cx) - hitHalfW,
-                    barRect.top,
-                    Math.round(cx) + hitHalfW,
-                    barRect.bottom);
+            int hitHalfW = Math.round(Math.min(step * 0.46f, radius * 1.22f));
+            int hitL = Math.max(Math.round(cx) - hitHalfW, leftNeighbor.centerX() + Math.round(radius));
+            int hitR = Math.min(Math.round(cx) + hitHalfW, rightNeighbor.centerX() - Math.round(radius));
+            if (hitR <= hitL) {
+                hitL = Math.round(cx) - 1;
+                hitR = Math.round(cx) + 1;
+            }
+            sEnHitRect.set(hitL, barRect.top, hitR, barRect.bottom);
             sEnVisible = true;
             sLastDrawnUptimeMs = SystemClock.uptimeMillis();
+
+            String geoKey = barRect.width() + "x" + barRect.height() + ":" + visibleRects.size()
+                    + ":" + Math.round(cx) + ":" + Math.round(step);
+            if (!geoKey.equals(sLastGeoKey)) {
+                sLastGeoKey = geoKey;
+                StringBuilder sb = new StringBuilder();
+                for (Rect vr : visibleRects) {
+                    sb.append(vr.centerX()).append(' ');
+                }
+                log("Inline toolbar geometry: bar=" + barRect + " iconCx=[" + sb + "] -> en=("
+                        + Math.round(cx) + "," + Math.round(cy) + ") diam=" + Math.round(diameter)
+                        + " step=" + Math.round(step));
+            }
 
             boolean dark = isDarkTheme(candRender);
             boolean active = (getCurrentModeByte() == MODE_ENGLISH);

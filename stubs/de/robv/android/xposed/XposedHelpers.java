@@ -11,4 +11,8 @@ public final class XposedHelpers {
     public static boolean getStaticBooleanField(Class<?> clazz, String fieldName) { return false; }
     public static byte getByteField(Object obj, String fieldName) { return 0; }
     public static Object getObjectField(Object obj, String fieldName) { return null; }
+    public static Object getStaticObjectField(Class<?> clazz, String fieldName) { return null; }
+    public static int getStaticIntField(Class<?> clazz, String fieldName) { return 0; }
+    public static byte getStaticByteField(Class<?> clazz, String fieldName) { return 0; }
+    public static int getIntField(Object obj, String fieldName) { return 0; }
 }
