@@ -1,7 +1,12 @@
 package app.moli.baidutoolbar;
 
 import android.app.Dialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -20,6 +25,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsetsController;
+import android.view.inputmethod.InputConnection;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
@@ -61,19 +67,30 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static volatile WeakReference<InputMethodService> sServiceRef = new WeakReference<>(null);
     private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
 
+    private static final String PREFS_NAME = "moli_baidu_toolbar";
+    private static final String PREF_AUTO_STROKE_HINT = "auto_stroke_hint";
+    private static final int BTN_NONE = 0;
+    private static final int BTN_EN = 1;
+    private static final int BTN_SHUN = 2;
+
     // Inline toolbar button state (drawn on the exact same row inside Baidu's CandHandler)
     private static final Rect sEnHitRect = new Rect();
+    private static final Rect sShunHitRect = new Rect();
     private static volatile boolean sEnVisible = false;
+    private static volatile boolean sShunVisible = false;
     private static volatile boolean sEnPressed = false;
-    private static volatile boolean sDownOnEn = false;
+    private static volatile boolean sShunPressed = false;
+    private static volatile int sActiveBtn = BTN_NONE;
     private static volatile boolean sLongPressed = false;
     private static volatile long sLastDrawnUptimeMs = 0L;
-    private static volatile boolean sLoggedGeometry = false;
+    private static volatile boolean sLastDarkTheme = false;
     private static volatile Class<?> sAbsCandCls;
     private static volatile boolean sN1CalledInFrame = false;
     private static volatile int sN1OffsetX = 0;
     private static volatile int sN1OffsetY = 0;
     private static volatile String sLastGeoKey = "";
+    private static volatile String sLastAutoCommitText = "";
+    private static volatile long sLastAutoCommitMs = 0L;
 
     private static volatile int sLastEnglishLayout = TYPE_ENGLISH_26;
     private static volatile boolean sProtectBaiduSlots = false;
@@ -82,11 +99,17 @@ public final class MainHook implements IXposedHookLoadPackage {
     private static final Paint sTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private static final Runnable sLongPressTask = () -> {
-        if (sDownOnEn && sEnPressed) {
+        if (sActiveBtn == BTN_EN && sEnPressed) {
             sLongPressed = true;
             sEnPressed = false;
             performHaptic(HapticFeedbackConstants.LONG_PRESS);
             toggleEnglishLayout();
+            invalidateToolbarViews();
+        } else if (sActiveBtn == BTN_SHUN && sShunPressed) {
+            sLongPressed = true;
+            sShunPressed = false;
+            performHaptic(HapticFeedbackConstants.LONG_PRESS);
+            toggleAutoStrokeHint();
             invalidateToolbarViews();
         }
     };
@@ -110,9 +133,10 @@ public final class MainHook implements IXposedHookLoadPackage {
         }
         sHooked = true;
         sClassLoader = lpparam.classLoader;
-        log("Initializing inline Baidu IME toolbar '英' button hook in process: " + lpparam.processName);
+        log("Initializing inline Baidu IME toolbar '英'/'顺' hook in process: " + lpparam.processName);
+        StrokeHintOverlay.setVisibilityCallback(() -> sMainHandler.post(MainHook::invalidateToolbarViews));
 
-        // 1. Track ImeService instance for theme detection, Toast context, and view invalidation
+        // 1. Track ImeService instance for theme detection, Toast context, insets, and view invalidation
         Class<?> imeServiceCls = XposedHelpers.findClassIfExists("com.baidu.input.ImeService", sClassLoader);
         if (imeServiceCls != null) {
             try {
@@ -135,6 +159,56 @@ public final class MainHook implements IXposedHookLoadPackage {
                 log("Hooked ImeService lifecycle");
             } catch (Throwable t) {
                 logError("Failed hooking ImeService", t);
+            }
+
+            try {
+                XposedHelpers.findAndHookMethod(imeServiceCls, "onComputeInsets",
+                        InputMethodService.Insets.class, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (param.thisObject instanceof InputMethodService) {
+                                    InputMethodService.Insets insets = (InputMethodService.Insets) param.args[0];
+                                    StrokeHintOverlay.applyInsets((InputMethodService) param.thisObject, insets);
+                                }
+                            }
+                        });
+                log("Hooked ImeService.onComputeInsets");
+            } catch (Throwable t) {
+                logError("Failed hooking ImeService.onComputeInsets", t);
+            }
+
+            try {
+                XposedHelpers.findAndHookMethod(imeServiceCls, "onFinishInputView",
+                        boolean.class, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                StrokeHintOverlay.dismiss();
+                            }
+                        });
+            } catch (Throwable t) {
+                logError("Failed hooking ImeService.onFinishInputView", t);
+            }
+
+            try {
+                XposedHelpers.findAndHookMethod(imeServiceCls, "onWindowHiddenInternal", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        StrokeHintOverlay.dismiss();
+                    }
+                });
+            } catch (Throwable t) {
+                logError("Failed hooking ImeService.onWindowHiddenInternal", t);
+            }
+
+            try {
+                XposedHelpers.findAndHookMethod(imeServiceCls, "onDestroy", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        StrokeHintOverlay.release();
+                    }
+                });
+            } catch (Throwable t) {
+                logError("Failed hooking ImeService.onDestroy", t);
             }
         }
 
@@ -194,8 +268,11 @@ public final class MainHook implements IXposedHookLoadPackage {
                             @Override
                             protected void beforeHookedMethod(MethodHookParam param) {
                                 sEnVisible = false;
+                                sShunVisible = false;
                                 sEnPressed = false;
-                                sDownOnEn = false;
+                                sShunPressed = false;
+                                sActiveBtn = BTN_NONE;
+                                StrokeHintOverlay.onCandidatesShown();
                             }
                         });
                 log("Hooked AbsCandHandler.F1(Canvas, int)");
@@ -284,6 +361,36 @@ public final class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             logError("Failed hooking InputStatMac.U", t);
         }
+
+        // 6. Hook AbsInputConnectionProxy.commitText for auto reverse-lookup stroke hint in non-stroke modes
+        try {
+            Class<?> icProxyCls = XposedHelpers.findClassIfExists(
+                    "com.baidu.input.ime.connection.AbsInputConnectionProxy", sClassLoader);
+            if (icProxyCls != null) {
+                XposedHelpers.findAndHookMethod(icProxyCls, "commitText",
+                        CharSequence.class, int.class, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (Boolean.FALSE.equals(param.getResult())) {
+                                    return;
+                                }
+                                CharSequence cs = (CharSequence) param.args[0];
+                                if (cs == null || cs.length() == 0) {
+                                    return;
+                                }
+                                byte mode = getCurrentModeByte();
+                                if (mode == 0 || mode == MODE_STROKE || mode == MODE_ENGLISH) {
+                                    return;
+                                }
+                                String text = cs.toString();
+                                sMainHandler.post(() -> handleAutoCommitStrokeHint(text));
+                            }
+                        });
+                log("Hooked AbsInputConnectionProxy.commitText(CharSequence, int)");
+            }
+        } catch (Throwable t) {
+            logError("Failed hooking AbsInputConnectionProxy.commitText", t);
+        }
     }
 
     private static void drawInlineEnglishButton(Object candHandler, Canvas canvas) {
@@ -291,6 +398,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             Object candRender = XposedHelpers.getObjectField(candHandler, "E0");
             if (candRender == null) {
                 sEnVisible = false;
+                sShunVisible = false;
                 return;
             }
             Rect[] iconRects = (Rect[]) XposedHelpers.callMethod(candRender, "R");
@@ -298,6 +406,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             Rect barRect = (Rect) XposedHelpers.callMethod(candRender, "U");
             if (iconRects == null || iconRects.length < 2 || barRect == null || barRect.height() <= 0) {
                 sEnVisible = false;
+                sShunVisible = false;
                 return;
             }
 
@@ -307,6 +416,7 @@ public final class MainHook implements IXposedHookLoadPackage {
                 byte w1 = XposedHelpers.getStaticByteField(absCandCls, "w1");
                 if (w1 != 0 || Math.abs(c1) > 4) {
                     sEnVisible = false;
+                    sShunVisible = false;
                     return;
                 }
             } catch (Throwable ignored) {
@@ -384,6 +494,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             }
             if (visibleRects.size() < 2) {
                 sEnVisible = false;
+                sShunVisible = false;
                 return;
             }
             Collections.sort(visibleRects, Comparator.comparingInt(Rect::centerX));
@@ -399,6 +510,7 @@ public final class MainHook implements IXposedHookLoadPackage {
             }
             if (bestIdx < 0) {
                 sEnVisible = false;
+                sShunVisible = false;
                 return;
             }
             Rect leftNeighbor = visibleRects.get(bestIdx);
@@ -437,16 +549,19 @@ public final class MainHook implements IXposedHookLoadPackage {
                     cx = (leftNeighbor.centerX() + rightNeighbor.centerX()) * 0.5f;
                 } else {
                     sEnVisible = false;
+                    sShunVisible = false;
                     return;
                 }
             }
             if (cx - radius < barRect.left + 6f || cx + radius > barRect.right - 6f) {
                 sEnVisible = false;
+                sShunVisible = false;
                 return;
             }
             for (Rect occ : visibleRects) {
                 if (Math.abs(cx - occ.centerX()) < diameter + 8f) {
                     sEnVisible = false;
+                    sShunVisible = false;
                     return;
                 }
             }
@@ -455,19 +570,48 @@ public final class MainHook implements IXposedHookLoadPackage {
                 cy = barRect.exactCenterY();
             }
 
-            int hitHalfW = Math.round(Math.min(step * 0.46f, radius * 1.22f));
-            int hitL = Math.max(Math.round(cx) - hitHalfW, leftNeighbor.centerX() + Math.round(radius));
-            int hitR = Math.min(Math.round(cx) + hitHalfW, rightNeighbor.centerX() - Math.round(radius));
-            if (hitR <= hitL) {
-                hitL = Math.round(cx) - 1;
-                hitR = Math.round(cx) + 1;
+            // Optional '顺' button placed one step to the left of '英' only when there is plenty of clear room
+            float cxShun = cx - step;
+            boolean showShun = (cxShun - leftNeighbor.centerX() >= diameter * 1.25f)
+                    && (cxShun - radius >= barRect.left + 6f)
+                    && (Math.abs(cxShun - cx) >= diameter + 8f);
+            if (showShun) {
+                for (Rect occ : visibleRects) {
+                    if (Math.abs(cxShun - occ.centerX()) < diameter + 8f) {
+                        showShun = false;
+                        break;
+                    }
+                }
             }
-            sEnHitRect.set(hitL, barRect.top, hitR, barRect.bottom);
+
+            int hitHalfW = Math.round(Math.min(step * 0.46f, radius * 1.22f));
+            int enHitL = Math.max(Math.round(cx) - hitHalfW, leftNeighbor.centerX() + Math.round(radius));
+            int enHitR = Math.min(Math.round(cx) + hitHalfW, rightNeighbor.centerX() - Math.round(radius));
+            if (showShun) {
+                int midX = Math.round((cxShun + cx) * 0.5f);
+                enHitL = Math.max(enHitL, midX + 1);
+                int shunHitL = Math.max(Math.round(cxShun) - hitHalfW, leftNeighbor.centerX() + Math.round(radius));
+                int shunHitR = Math.min(Math.round(cxShun) + hitHalfW, midX - 1);
+                if (shunHitR > shunHitL) {
+                    sShunHitRect.set(shunHitL, barRect.top, shunHitR, barRect.bottom);
+                    sShunVisible = true;
+                } else {
+                    showShun = false;
+                    sShunVisible = false;
+                }
+            } else {
+                sShunVisible = false;
+            }
+            if (enHitR <= enHitL) {
+                enHitL = Math.round(cx) - 1;
+                enHitR = Math.round(cx) + 1;
+            }
+            sEnHitRect.set(enHitL, barRect.top, enHitR, barRect.bottom);
             sEnVisible = true;
             sLastDrawnUptimeMs = SystemClock.uptimeMillis();
 
             String geoKey = barRect.width() + "x" + barRect.height() + ":" + visibleRects.size()
-                    + ":" + Math.round(cx) + ":" + Math.round(step);
+                    + ":" + Math.round(cx) + ":" + (showShun ? Math.round(cxShun) : "none") + ":" + Math.round(step);
             if (!geoKey.equals(sLastGeoKey)) {
                 sLastGeoKey = geoKey;
                 StringBuilder sb = new StringBuilder();
@@ -475,56 +619,66 @@ public final class MainHook implements IXposedHookLoadPackage {
                     sb.append(vr.centerX()).append(' ');
                 }
                 log("Inline toolbar geometry: bar=" + barRect + " iconCx=[" + sb + "] -> en=("
-                        + Math.round(cx) + "," + Math.round(cy) + ") diam=" + Math.round(diameter)
-                        + " step=" + Math.round(step));
+                        + Math.round(cx) + "," + Math.round(cy) + ") shun="
+                        + (showShun ? Math.round(cxShun) : "hidden")
+                        + " diam=" + Math.round(diameter) + " step=" + Math.round(step));
             }
 
             boolean dark = isDarkTheme(candRender);
-            boolean active = (getCurrentModeByte() == MODE_ENGLISH);
+            sLastDarkTheme = dark;
+            boolean enActive = (getCurrentModeByte() == MODE_ENGLISH);
+            boolean shunActive = StrokeHintOverlay.isVisible();
 
-            // Match Baidu's exact native circular badge color (#424242 on dark skin, #ECEEF2 on light skin)
-            int circleColor;
-            if (dark) {
-                circleColor = sEnPressed ? 0xFF5A5A5A : 0xFF424242;
-            } else {
-                circleColor = sEnPressed ? 0xFFD6DAE2 : 0xFFECEEF2;
+            drawCircleBadge(canvas, cx, cy, radius, diameter, dark, sEnPressed, enActive, "英");
+            if (showShun) {
+                drawCircleBadge(canvas, cxShun, cy, radius, diameter, dark, sShunPressed, shunActive, "顺");
             }
-            sCirclePaint.setColor(circleColor);
-            canvas.drawCircle(cx, cy, radius, sCirclePaint);
-
-            // Match Baidu's exact native text color: #377EF7 blue when active, #F1F1F1 (dark) / #333333 (light)
-            int textColor;
-            if (active) {
-                textColor = 0xFF377EF7;
-            } else {
-                textColor = dark ? 0xFFF1F1F1 : 0xFF333333;
-            }
-            sTextPaint.setColor(textColor);
-            sTextPaint.setTextSize(diameter * 0.50f);
-            sTextPaint.setFakeBoldText(false);
-            Paint.FontMetrics fm = sTextPaint.getFontMetrics();
-            float textBaselineY = cy - (fm.ascent + fm.descent) * 0.5f;
-            canvas.drawText("英", cx, textBaselineY, sTextPaint);
         } catch (Throwable t) {
             logError("drawInlineEnglishButton failed", t);
         }
     }
 
+    private static void drawCircleBadge(Canvas canvas, float cx, float cy, float radius, float diameter,
+                                        boolean dark, boolean pressed, boolean active, String label) {
+        int circleColor;
+        if (dark) {
+            circleColor = pressed ? 0xFF5A5A5A : 0xFF424242;
+        } else {
+            circleColor = pressed ? 0xFFD6DAE2 : 0xFFECEEF2;
+        }
+        sCirclePaint.setColor(circleColor);
+        canvas.drawCircle(cx, cy, radius, sCirclePaint);
+
+        int textColor;
+        if (active) {
+            textColor = 0xFF377EF7;
+        } else {
+            textColor = dark ? 0xFFF1F1F1 : 0xFF333333;
+        }
+        sTextPaint.setColor(textColor);
+        sTextPaint.setTextSize(diameter * 0.50f);
+        sTextPaint.setFakeBoldText(false);
+        Paint.FontMetrics fm = sTextPaint.getFontMetrics();
+        float textBaselineY = cy - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(label, cx, textBaselineY, sTextPaint);
+    }
+
     private static boolean handleInlineTouch(Object candHandler, MotionEvent ev) {
         try {
-            if (!sEnVisible && !sDownOnEn) {
+            if (!sEnVisible && !sShunVisible && sActiveBtn == BTN_NONE) {
                 return false;
             }
             // Verify toolbar mode is actually active (no candidates showing)
-            if (!sDownOnEn) {
+            if (sActiveBtn == BTN_NONE) {
                 if (SystemClock.uptimeMillis() - sLastDrawnUptimeMs > 15000L) {
-                    // Still allow if ICandStatus.C() confirms toolbar mode
                     if (!isToolbarModeActive(candHandler)) {
                         sEnVisible = false;
+                        sShunVisible = false;
                         return false;
                     }
                 } else if (!isToolbarModeActive(candHandler)) {
                     sEnVisible = false;
+                    sShunVisible = false;
                     return false;
                 }
             }
@@ -535,29 +689,37 @@ public final class MainHook implements IXposedHookLoadPackage {
 
             if (action == MotionEvent.ACTION_DOWN) {
                 if (sEnVisible && sEnHitRect.contains(x, y)) {
-                    sDownOnEn = true;
+                    sActiveBtn = BTN_EN;
                     sEnPressed = true;
-                    sLongPressed = false;
-                    sMainHandler.removeCallbacks(sLongPressTask);
-                    sMainHandler.postDelayed(sLongPressTask, 500L);
-                    invalidateToolbarViews();
-                    return true;
-                }
-                return false;
-            }
-
-            if (!sDownOnEn) {
-                return false;
-            }
-
-            if (action == MotionEvent.ACTION_MOVE) {
-                boolean inside = sEnHitRect.contains(x, y);
-                if (!inside && sEnPressed) {
+                    sShunPressed = false;
+                } else if (sShunVisible && sShunHitRect.contains(x, y)) {
+                    sActiveBtn = BTN_SHUN;
+                    sShunPressed = true;
                     sEnPressed = false;
+                } else {
+                    return false;
+                }
+                sLongPressed = false;
+                sMainHandler.removeCallbacks(sLongPressTask);
+                sMainHandler.postDelayed(sLongPressTask, 500L);
+                invalidateToolbarViews();
+                return true;
+            }
+
+            if (sActiveBtn == BTN_NONE) {
+                return false;
+            }
+
+            Rect activeRect = (sActiveBtn == BTN_EN) ? sEnHitRect : sShunHitRect;
+            if (action == MotionEvent.ACTION_MOVE) {
+                boolean inside = activeRect.contains(x, y);
+                boolean curPressed = (sActiveBtn == BTN_EN) ? sEnPressed : sShunPressed;
+                if (!inside && curPressed) {
+                    setActivePressed(false);
                     sMainHandler.removeCallbacks(sLongPressTask);
                     invalidateToolbarViews();
-                } else if (inside && !sEnPressed && !sLongPressed) {
-                    sEnPressed = true;
+                } else if (inside && !curPressed && !sLongPressed) {
+                    setActivePressed(true);
                     invalidateToolbarViews();
                 }
                 return true;
@@ -565,22 +727,29 @@ public final class MainHook implements IXposedHookLoadPackage {
 
             if (action == MotionEvent.ACTION_UP) {
                 sMainHandler.removeCallbacks(sLongPressTask);
-                boolean shouldTrigger = !sLongPressed && sEnHitRect.contains(x, y);
-                sDownOnEn = false;
+                int btn = sActiveBtn;
+                boolean shouldTrigger = !sLongPressed && activeRect.contains(x, y);
+                sActiveBtn = BTN_NONE;
                 sEnPressed = false;
+                sShunPressed = false;
                 sLongPressed = false;
                 invalidateToolbarViews();
                 if (shouldTrigger) {
                     performHaptic(HapticFeedbackConstants.KEYBOARD_TAP);
-                    onEnglishButtonTapped();
+                    if (btn == BTN_EN) {
+                        onEnglishButtonTapped();
+                    } else if (btn == BTN_SHUN) {
+                        onStrokeButtonTapped();
+                    }
                 }
                 return true;
             }
 
             if (action == MotionEvent.ACTION_CANCEL) {
                 sMainHandler.removeCallbacks(sLongPressTask);
-                sDownOnEn = false;
+                sActiveBtn = BTN_NONE;
                 sEnPressed = false;
+                sShunPressed = false;
                 sLongPressed = false;
                 invalidateToolbarViews();
                 return true;
@@ -589,6 +758,14 @@ public final class MainHook implements IXposedHookLoadPackage {
             logError("handleInlineTouch failed", t);
         }
         return false;
+    }
+
+    private static void setActivePressed(boolean pressed) {
+        if (sActiveBtn == BTN_EN) {
+            sEnPressed = pressed;
+        } else if (sActiveBtn == BTN_SHUN) {
+            sShunPressed = pressed;
+        }
     }
 
     private static boolean isToolbarModeActive(Object candHandler) {
@@ -622,6 +799,129 @@ public final class MainHook implements IXposedHookLoadPackage {
             syncKeyMapSwitcherForEnglish();
             invalidateToolbarViews();
         }, 100);
+    }
+
+    private static void onStrokeButtonTapped() {
+        if (StrokeHintOverlay.isVisible()) {
+            StrokeHintOverlay.dismiss();
+            return;
+        }
+        InputMethodService service = sServiceRef.get();
+        if (service == null) {
+            return;
+        }
+        StrokeDict dict = StrokeDict.get();
+        if (dict == null) {
+            return;
+        }
+
+        int[] cps = null;
+        int initialIdx = 0;
+
+        try {
+            InputConnection ic = service.getCurrentInputConnection();
+            if (ic != null) {
+                CharSequence sel = ic.getSelectedText(0);
+                if (sel != null && sel.length() > 0) {
+                    int[] found = dict.extractKnownCjk(sel, 4, false);
+                    if (found.length > 0) {
+                        cps = found;
+                        initialIdx = 0;
+                    }
+                }
+                if (cps == null) {
+                    CharSequence before = ic.getTextBeforeCursor(8, 0);
+                    if (before != null && before.length() > 0) {
+                        int[] found = dict.extractKnownCjk(before, 4, true);
+                        if (found.length > 0) {
+                            cps = found;
+                            initialIdx = found.length - 1;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        if (cps == null) {
+            try {
+                ClipboardManager cm = (ClipboardManager) service.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip()) {
+                    ClipData clip = cm.getPrimaryClip();
+                    if (clip != null && clip.getItemCount() > 0) {
+                        CharSequence cs = clip.getItemAt(0).coerceToText(service);
+                        int[] found = dict.extractKnownCjk(cs, 4, false);
+                        if (found.length > 0) {
+                            cps = found;
+                            initialIdx = 0;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (cps != null && cps.length > 0) {
+            StrokeHintOverlay.show(service, cps, initialIdx, sLastDarkTheme, true);
+            return;
+        }
+
+        try {
+            Intent intent = new Intent();
+            intent.setClassName("app.moli.strokelookup", "app.moli.strokelookup.MainActivity");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            service.startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(service, "光标前/剪贴板暂无汉字，可安装「查笔顺」APP 查询", Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            Toast.makeText(service, "光标前/剪贴板暂无汉字", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static void handleAutoCommitStrokeHint(String text) {
+        InputMethodService service = sServiceRef.get();
+        if (service == null || !isAutoHintEnabled(service)) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (text.equals(sLastAutoCommitText) && (now - sLastAutoCommitMs) < 250L) {
+            return;
+        }
+        sLastAutoCommitText = text;
+        sLastAutoCommitMs = now;
+
+        StrokeDict dict = StrokeDict.get();
+        if (dict == null) {
+            return;
+        }
+        int[] cps = dict.extractKnownCjk(text, 5, false);
+        if (cps.length >= 1 && cps.length <= 4) {
+            StrokeHintOverlay.show(service, cps, 0, sLastDarkTheme, false);
+        }
+    }
+
+    private static boolean isAutoHintEnabled(Context ctx) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            return sp.getBoolean(PREF_AUTO_STROKE_HINT, true);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static void toggleAutoStrokeHint() {
+        InputMethodService service = sServiceRef.get();
+        if (service == null) {
+            return;
+        }
+        boolean next = !isAutoHintEnabled(service);
+        service.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_AUTO_STROKE_HINT, next)
+                .apply();
+        Toast.makeText(service,
+                next ? "笔顺自动提示：已开启（拼音/手写/语音上屏时显示）" : "笔顺自动提示：已关闭",
+                Toast.LENGTH_SHORT).show();
     }
 
     private static void toggleEnglishLayout() {

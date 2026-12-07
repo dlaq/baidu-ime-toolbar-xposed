@@ -1,9 +1,6 @@
 build/
 dist/
-*.iml
-.idea/
-.gradle/
+stroke-lookup-app/build/
+stroke-lookup-app/dist/
+*.log
 .DS_Store
-*.keystore
-*.jks
-local.properties
