@@ -62,7 +62,6 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         darkTheme = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
-        configureSystemBars();
 
         try {
             dict = StrokeDict.get(this);
@@ -75,6 +74,7 @@ public final class MainActivity extends Activity {
         historyStore = new HistoryStore(this);
 
         buildUi();
+        configureSystemBars();
         handleIncomingIntent(getIntent());
     }
 
@@ -94,11 +94,19 @@ public final class MainActivity extends Activity {
         win.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= 30) {
             win.setDecorFitsSystemWindows(false);
-            WindowInsetsController ctrl = win.getInsetsController();
-            if (ctrl != null) {
-                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                ctrl.setSystemBarsAppearance(darkTheme ? 0 : mask, mask);
+            View decor = win.getDecorView();
+            if (decor != null) {
+                decor.post(() -> {
+                    try {
+                        WindowInsetsController ctrl = decor.getWindowInsetsController();
+                        if (ctrl != null) {
+                            int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                            ctrl.setSystemBarsAppearance(darkTheme ? 0 : mask, mask);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
             }
         }
     }

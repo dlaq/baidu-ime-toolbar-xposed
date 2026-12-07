@@ -128,12 +128,14 @@ public final class StrokeCardController {
         badgeRow.setGravity(Gravity.CENTER_VERTICAL);
 
         pinyinBadge = makeTagView("", accentBgSoft(), 0xFF377EF7);
+        pinyinBadge.setSingleLine(true);
         LinearLayout.LayoutParams pyLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         pyLp.rightMargin = dp(6);
         badgeRow.addView(pinyinBadge, pyLp);
 
         countBadge = makeTagView("", chipBg(), textSecondary());
+        countBadge.setSingleLine(true);
         badgeRow.addView(countBadge);
         metaCol.addView(badgeRow);
         header.addView(metaCol, metaLp);
@@ -350,7 +352,7 @@ public final class StrokeCardController {
         } else {
             pinyinBadge.setVisibility(View.GONE);
         }
-        countBadge.setText(currentEntry.strokes.length() + " 画 · " + StrokeDict.toDigits(currentEntry.strokes));
+        countBadge.setText(currentEntry.strokes.length() + " 画");
         updateFavButton();
 
         String note = TrickyNotes.get(currentEntry.codePoint);
